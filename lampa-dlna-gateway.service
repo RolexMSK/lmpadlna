@@ -1,0 +1,17 @@
+[Unit]
+Description=Lampa DLNA Gateway (JSON/CORS bridge to MiniDLNA)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rolex
+Group=rolex
+WorkingDirectory=/home/rolex/lampa-dlna
+ExecStart=/usr/bin/python3 -u /home/rolex/lampa-dlna/dlna_gateway.py --host 0.0.0.0 --port 8099 --dlna http://192.168.13.222:8200
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
