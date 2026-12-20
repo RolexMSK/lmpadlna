@@ -425,6 +425,13 @@
             lampa_dlna_tech_section: { ru: 'Характеристики файла', en: 'File details' },
             lampa_dlna_no_resource: { ru: 'У этого файла нет доступной видеоссылки', en: 'This file has no playable video URL' },
             lampa_dlna_play_error: { ru: 'Не удалось запустить видео', en: 'Could not start playback' },
+            lampa_dlna_searching_devices: { ru: 'Поиск DLNA-серверов в локальной сети…', en: 'Searching for DLNA servers on the local network…' },
+            lampa_dlna_choose_server_title: { ru: 'Выберите DLNA-сервер', en: 'Choose a DLNA server' },
+            lampa_dlna_choose_server_subtitle: { ru: 'В сети найдено несколько DLNA-серверов. Выберите, какой использовать.', en: 'Several DLNA servers were found. Choose one to use.' },
+            lampa_dlna_discover_action: { ru: 'Найти DLNA-серверы', en: 'Find DLNA servers' },
+            lampa_dlna_discover_action_meta: { ru: 'Автоматический поиск DLNA-серверов в локальной сети', en: 'Search for DLNA servers on the local network automatically' },
+            lampa_dlna_discover_again: { ru: 'Искать серверы снова', en: 'Search for servers again' },
+            lampa_dlna_no_servers_found: { ru: 'DLNA-серверы не найдены. Проверьте, что сервер включён и находится в той же локальной сети.', en: 'No DLNA servers found. Make sure the server is on and connected to the same local network.' },
             lampa_dlna_unit_h: { ru: ' ч ', en: ' h ' },
             lampa_dlna_unit_m: { ru: ' мин ', en: ' min ' },
             lampa_dlna_unit_s: { ru: ' с', en: ' s' },
@@ -1565,6 +1572,124 @@
             });
         }
 
+        function deviceBaseUrl(item) {
+            return item && (item.baseURL || item.url) || '';
+        }
+
+        function discoveredDeviceMeta(item) {
+            var parts = [];
+            var model = item.modelName || '';
+
+            if (/minidlna/i.test(model)) model = 'MiniDLNA' + (item.modelNumber ? ' ' + item.modelNumber : '');
+            if (model) parts.push(model);
+
+            var base = deviceBaseUrl(item);
+            if (base) parts.push(base.replace(/^https?:\/\//, ''));
+
+            return parts.join(' · ');
+        }
+
+        function chooseDiscoveredDevice(item, entry) {
+            var base = deviceBaseUrl(item);
+
+            if (!base) {
+                renderError(entry, tr('lampa_dlna_no_servers_found'));
+                return;
+            }
+
+            Lampa.Storage.set(KEY_SERVER, base);
+            loadEntry(entry);
+        }
+
+        function renderServerChoice(entry, devices) {
+            view.empty();
+            appendHero(tr('lampa_dlna_choose_server_title'), tr('lampa_dlna_choose_server_subtitle'), '');
+
+            var list = node('div', 'lampa-dlna__list');
+            var first = null;
+
+            for (var i = 0; i < devices.length; i++) {
+                (function (item) {
+                    var row = createRow({
+                        kind: 'server',
+                        icon: 'menu',
+                        title: item.friendlyName || tr('lampa_dlna_title'),
+                        meta: discoveredDeviceMeta(item),
+                        onEnter: function () {
+                            chooseDiscoveredDevice(item, entry);
+                        }
+                    });
+
+                    if (!first) first = row;
+                    list.append(row);
+                })(devices[i]);
+            }
+
+            list.append(createRow({
+                kind: 'action',
+                icon: 'search',
+                title: tr('lampa_dlna_discover_again'),
+                meta: tr('lampa_dlna_discover_action_meta'),
+                onEnter: function () {
+                    runDiscovery(entry, false);
+                }
+            }));
+
+            view.append(list);
+            scroll.reset();
+            last = first;
+            refreshFocus();
+        }
+
+        function discoverRow() {
+            return createRow({
+                kind: 'action',
+                icon: 'menu',
+                title: tr('lampa_dlna_discover_action'),
+                meta: tr('lampa_dlna_discover_action_meta'),
+                onEnter: function () {
+                    runDiscovery(currentEntry(), false);
+                }
+            });
+        }
+
+        function runDiscovery(entry, initial) {
+            loadToken++;
+            var token = loadToken;
+
+            if (activeXhr) {
+                try { activeXhr.abort(); } catch (error) {}
+                activeXhr = null;
+            }
+
+            renderLoading(entry, tr('lampa_dlna_searching_devices'));
+
+            var xhr = apiGet('/api/discover', { timeout: 2 }, function (response) {
+                if (destroyed || token !== loadToken) return;
+                activeXhr = null;
+
+                var devices = response.devices || [];
+
+                if (devices.length === 1) {
+                    chooseDiscoveredDevice(devices[0], entry);
+                } else if (devices.length > 1) {
+                    renderServerChoice(entry, devices);
+                } else {
+                    if (!initial) Lampa.Noty.show(tr('lampa_dlna_no_servers_found'));
+                    loadEntry(entry);
+                }
+            }, function (message) {
+                if (destroyed || token !== loadToken) return;
+                activeXhr = null;
+
+                // Если SSDP недоступен, пробуем DLNA-сервер по умолчанию из шлюза.
+                if (!initial) Lampa.Noty.show(message || tr('lampa_dlna_no_servers_found'));
+                loadEntry(entry);
+            });
+
+            activeXhr = xhr;
+        }
+
         function promptSearch() {
             var controller = Lampa.Controller.enabled().name;
 
@@ -1604,14 +1729,14 @@
             }
         }
 
-        function renderLoading(entry) {
+        function renderLoading(entry, customText) {
             view.empty();
             appendHero(pageTitle(entry), '', '');
 
             var loading = node('div', 'lampa-dlna__loading');
             loading.append(node('span', 'lampa-dlna__spinner'));
 
-            var text = tr('lampa_dlna_loading');
+            var text = customText || tr('lampa_dlna_loading');
             if (entry.type === 'browse' && !isRootEntry(entry)) text = tr('lampa_dlna_loading_folder');
             if (entry.type === 'search' || entry.type === 'all') text = tr('lampa_dlna_searching');
 
@@ -1638,6 +1763,16 @@
                 meta: tr('lampa_dlna_retry_meta'),
                 onEnter: function () {
                     loadEntry(entry);
+                }
+            }));
+
+            list.append(createRow({
+                kind: 'action',
+                icon: 'menu',
+                title: tr('lampa_dlna_discover_action'),
+                meta: tr('lampa_dlna_discover_action_meta'),
+                onEnter: function () {
+                    runDiscovery(entry, false);
                 }
             }));
 
@@ -1684,6 +1819,7 @@
 
                 var rootFolders = sortRootFolders(folders);
                 for (i = 0; i < rootFolders.length; i++) list.append(folderRow(rootFolders[i]));
+                list.append(discoverRow());
             } else {
                 if (stack.length > 1) list.append(backRow());
 
@@ -1923,6 +2059,12 @@
 
             if (entry.type === 'detail') {
                 renderDetail(entry);
+                return;
+            }
+
+            if (entry.type === 'browse' && isRootEntry(entry) && !serverUrl() && !entry._autoDiscoveryTried) {
+                entry._autoDiscoveryTried = true;
+                runDiscovery(entry, true);
                 return;
             }
 

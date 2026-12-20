@@ -32,7 +32,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Универсальный шлюз не знает заранее адрес DLNA-сервера пользователя.
 # Укажите его через --dlna http://<host>:8200 или переменную DLNA_SERVER.
@@ -45,6 +45,8 @@ DEVICE_TTL = 300.0
 DEVICE_CACHE = {}
 DEVICE_LOCK = threading.Lock()
 REQUEST_TIMEOUT = 15
+SSDP_ADDRESS = "239.255.255.250"
+SSDP_PORT = 1900
 SUBTITLE_CACHE_DIR = os.path.join(BASE_DIR, "subtitles")
 SUBTITLE_MEMORY_CACHE = {}
 SUBTITLE_CACHE_LOCK = threading.Lock()
@@ -202,6 +204,114 @@ def resolve_device(server):
 
 def device_public(device):
     return {key: value for key, value in device.items() if not key.startswith("_")}
+
+
+def build_ssdp_search(target, mx=1):
+    return (
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: %s:%s\r\n"
+        'MAN: "ssdp:discover"\r\n'
+        "MX: %s\r\n"
+        "ST: %s\r\n"
+        "USER-AGENT: %s UPnP/1.1\r\n"
+        "\r\n"
+    ) % (SSDP_ADDRESS, SSDP_PORT, mx, target, USER_AGENT)
+
+
+def parse_ssdp_headers(payload):
+    try:
+        text = payload.decode("latin-1", "replace")
+    except Exception:
+        return {}
+    lines = text.replace("\r\n", "\n").split("\n")
+    if not lines or "HTTP/" not in lines[0]:
+        return {}
+    headers = {}
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        headers[key.strip().upper()] = value.strip()
+    return headers
+
+
+def discover_dlna(timeout=3.0):
+    """SSDP M-SEARCH по UDP: находит DLNA MediaServer'ы в локальной сети.
+
+    Возвращает только устройства, у которых реально есть ContentDirectory
+    (JSON-описание уже проверено через resolve_device).
+    """
+    timeout = max(0.5, min(float(timeout), 10.0))
+    started = time.monotonic()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    devices = {}
+    seen_locations = set()
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        sock.settimeout(0.25)
+        sock.bind(("", 0))
+
+        targets = [
+            "urn:schemas-upnp-org:device:MediaServer:1",
+            "ssdp:all",
+        ]
+        messages = [build_ssdp_search(target, 1) for target in targets]
+
+        def send_searches():
+            for message in messages:
+                try:
+                    sock.sendto(message.encode("ascii"), (SSDP_ADDRESS, SSDP_PORT))
+                except OSError:
+                    pass
+
+        send_searches()
+        next_send = time.monotonic() + 0.8
+        sent_twice = False
+
+        while time.monotonic() - started < timeout:
+            if not sent_twice and time.monotonic() >= next_send:
+                send_searches()
+                sent_twice = True
+            try:
+                payload, address = sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            headers = parse_ssdp_headers(payload)
+            location = headers.get("LOCATION", "")
+            if not location or location in seen_locations:
+                continue
+            seen_locations.add(location)
+
+            try:
+                device = resolve_device(location)
+            except ApiError:
+                continue
+
+            public = device_public(device)
+            public["discovery"] = "ssdp"
+            public["location"] = location
+            public["ssdpServer"] = headers.get("SERVER", "")
+            public["sourceIp"] = address[0]
+
+            key = device.get("udn") or device.get("baseURL") or location
+            devices[key] = public
+    finally:
+        sock.close()
+
+    result = sorted(
+        devices.values(),
+        key=lambda item: (item.get("friendlyName", "").lower(), item.get("baseURL", "")),
+    )
+    return {
+        "ok": True,
+        "devices": result,
+        "count": len(result),
+        "elapsedMs": int((time.monotonic() - started) * 1000),
+    }
 
 
 def call_soap(device, action, arguments):
@@ -719,7 +829,8 @@ INDEX_HTML = """<!doctype html>
 GET  /api/browse?server=http://192.168.13.222:8200&amp;id=0
 GET  /api/search_videos?server=http://192.168.13.222:8200&amp;q=Watchmen
 GET  /api/probe?server=http://192.168.13.222:8200&amp;url=...
-GET  /api/subtitle?server=http://192.168.13.222:8200&amp;url=...&amp;index=6</pre>
+GET  /api/subtitle?server=http://192.168.13.222:8200&amp;url=...&amp;index=6
+GET  /api/discover — поиск DLNA-серверов через SSDP (без параметров)</pre>
 <p>Адрес DLNA-сервера по умолчанию: <code>__DLNA__</code></p></body></html>"""
 
 
@@ -830,6 +941,15 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             server = param("server") or self.server_config["dlna"]
+
+            if path == "/api/discover":
+                timeout = param("timeout", "3") or "3"
+                try:
+                    timeout_value = float(timeout)
+                except ValueError:
+                    timeout_value = 3.0
+                self.send_json(200, discover_dlna(timeout_value))
+                return
 
             if path == "/api/browse":
                 result = browse(
